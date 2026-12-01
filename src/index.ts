@@ -18,9 +18,10 @@ await bot.api.setMyCommands([
     .filter((c) => c.name !== "start")
     .map((c) => ({ command: c.name, description: c.description })),
   { command: "ai", description: "Chat dengan AI — /ai [pertanyaan]" },
+  { command: "skill", description: "Pilih skill AI (coding/skripsi/menulis/dll)" },
   { command: "imagine", description: "Generate gambar AI — /imagine [deskripsi]" },
   { command: "newchat", description: "Reset memory percakapan AI" },
-  { command: "history", description: "Lihat riwayat percakapan AI" },
+  { command: "history", description: "Lihat riwayat & mode AI aktif" },
 ]);
 
 // Graceful shutdown
