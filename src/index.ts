@@ -13,11 +13,15 @@ initReminders(async (chatId, text, threadId) => {
 });
 
 // Daftarkan menu perintah ke Telegram
-await bot.api.setMyCommands(
-  commands
+await bot.api.setMyCommands([
+  ...commands
     .filter((c) => c.name !== "start")
-    .map((c) => ({ command: c.name, description: c.description }))
-);
+    .map((c) => ({ command: c.name, description: c.description })),
+  { command: "ai", description: "Chat dengan AI — /ai [pertanyaan]" },
+  { command: "imagine", description: "Generate gambar AI — /imagine [deskripsi]" },
+  { command: "newchat", description: "Reset memory percakapan AI" },
+  { command: "history", description: "Lihat riwayat percakapan AI" },
+]);
 
 // Graceful shutdown
 const shutdown = async (signal: string) => {

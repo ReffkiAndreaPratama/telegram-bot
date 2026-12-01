@@ -922,7 +922,6 @@ const warna: CommandDefinition = {
   },
 };
 
-// Update /help dengan fitur baru
 export const commands: CommandDefinition[] = [
   start, help, ping, id, calc, roll, coinflip,
   joke, quote, fact,
@@ -931,4 +930,5 @@ export const commands: CommandDefinition[] = [
   tebakangka, tebakkata, poll,
   hitungmundur, bmi, password, suhu,
   encode, decode, warna,
+  // AI commands didaftarkan manual di bot.ts (ai, newchat, history, imagine)
 ];
