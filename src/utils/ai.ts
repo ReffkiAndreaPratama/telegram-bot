@@ -142,34 +142,11 @@ export function setUserMode(userId: number, mode: string) {
   writeDB("tele_ai_modes.json", db);
 }
 
-// ─── Multi LLM Router ─────────────────────────────────────────────────────────
-async function tryGroq(messages: Msg[], model = "llama-3.1-70b-versatile"): Promise<string> {
-  const key = process.env.GROQ_API_KEY;
-  if (!key) throw new Error("No key");
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-    body: JSON.stringify({ model, messages, max_tokens: 2048 }),
-    signal: AbortSignal.timeout(20000),
-  });
-  const data = await res.json() as { choices: Array<{ message: { content: string } }> };
-  return data.choices[0].message.content;
-}
+// ─── Multi LLM Router dengan 10+ provider — auto-switch saat limit ────────────
+// Source: github.com/amardeeplakshkar/awesome-free-llm-apis (CC0)
 
-async function tryFreeLLM(messages: Msg[]): Promise<string> {
-  const res = await fetch("https://api.apisfreellm.com/v1/chat/completions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer free" },
-    body: JSON.stringify({ model: "gpt-4o-mini", messages, max_tokens: 2048 }),
-    signal: AbortSignal.timeout(25000),
-  });
-  const data = await res.json() as { choices: Array<{ message: { content: string } }> };
-  return data.choices[0].message.content;
-}
-
-async function tryOpenRouter(messages: Msg[], model = "nousresearch/hermes-3-llama-3.1-8b:free"): Promise<string> {
-  const key = process.env.OPENROUTER_API_KEY ?? "";
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+async function callOAI(url: string, key: string, model: string, messages: Msg[], timeout = 20000): Promise<string> {
+  const r = await fetch(`${url}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -177,44 +154,20 @@ async function tryOpenRouter(messages: Msg[], model = "nousresearch/hermes-3-lla
       "X-Title": "Telegram AI Agent",
       ...(key ? { Authorization: `Bearer ${key}` } : {}),
     },
-    body: JSON.stringify({ model, messages, max_tokens: 2048 }),
-    signal: AbortSignal.timeout(25000),
+    body: JSON.stringify({ model, messages, max_tokens: 2048, temperature: 0.7 }),
+    signal: AbortSignal.timeout(timeout),
   });
-  const data = await res.json() as { choices: Array<{ message: { content: string } }> };
-  return data.choices[0].message.content;
-}
-
-async function tryGemini(messages: Msg[]): Promise<string> {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("No key");
-  const contents = messages.filter(m => m.role !== "system")
-    .map(m => ({ role: m.role === "user" ? "user" : "model", parts: [{ text: m.content }] }));
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${key}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents, generationConfig: { maxOutputTokens: 2048 } }),
-    signal: AbortSignal.timeout(20000),
-  });
-  const data = await res.json() as { candidates: Array<{ content: { parts: Array<{ text: string }> } }> };
-  return data.candidates[0].content.parts[0].text;
-}
-
-async function tryPaxsenix(messages: Msg[]): Promise<string> {
-  const last = messages.filter(m => m.role !== "system").slice(-3);
-  const prompt = last.map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n") + "\nAssistant:";
-  const res = await fetch("https://api.paxsenix.biz.id/ai/gpt4", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = await res.json() as { message?: string; result?: string };
-  return data.message ?? data.result ?? "Maaf tidak bisa menjawab.";
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const d = await r.json() as { choices?: Array<{ message: { content: string } }>; error?: { message: string } };
+  if (d.error) throw new Error(d.error.message);
+  const c = d.choices?.[0]?.message?.content?.trim();
+  if (!c) throw new Error("Empty response");
+  return c;
 }
 
 // ─── Main AI function ─────────────────────────────────────────────────────────
 export async function askAI(userId: number, userMessage: string, overrideMode?: string): Promise<string> {
-  const mode = overrideMode ?? getUserMode(userId);
+  const mode  = overrideMode ?? getUserMode(userId);
   const skill = SKILLS[mode] ?? SKILLS.default!;
   const history = getHistory(userId);
   history.push({ role: "user", content: userMessage });
@@ -224,29 +177,66 @@ export async function askAI(userId: number, userMessage: string, overrideMode?: 
     ...history.slice(-15),
   ];
 
-  let reply = "";
+  const gk  = process.env.GROQ_API_KEY    ?? "";
+  const gmk = process.env.GEMINI_API_KEY  ?? "";
+  const ork  = process.env.OPENROUTER_API_KEY ?? "";
+  const msk  = process.env.MISTRAL_API_KEY ?? "";
+  const nvk  = process.env.NVIDIA_API_KEY ?? "";
 
-  // Priority: Groq (fastest) → Gemini → FreeLLM → OpenRouter → Paxsenix
-  const providers: Array<[() => Promise<string>, string]> = [
-    [() => tryGroq(messages), "Groq"],
-    [() => tryGemini(messages), "Gemini"],
-    [() => tryFreeLLM(messages), "FreeLLM"],
-    [() => tryOpenRouter(messages), "OpenRouter"],
-    [() => tryPaxsenix(messages), "Paxsenix"],
+  // Urutan prioritas: provider paling cepat/terbaik duluan
+  const providers: Array<{ name: string; fn: () => Promise<string> }> = [
+    // ── Tier 1: Butuh key (tercepat) ──────────────────────────────────────────
+    ...(gk  ? [{ name: "Groq/Llama4-Maverick",  fn: () => callOAI("https://api.groq.com/openai/v1", gk,  "meta-llama/llama-4-maverick-17b-128e-instruct", messages, 15000) }] : []),
+    ...(gk  ? [{ name: "Groq/Llama3.3-70B",     fn: () => callOAI("https://api.groq.com/openai/v1", gk,  "llama-3.3-70b-versatile",   messages, 15000) }] : []),
+    ...(gk  ? [{ name: "Groq/Llama3.1-8B",      fn: () => callOAI("https://api.groq.com/openai/v1", gk,  "llama-3.1-8b-instant",      messages, 10000) }] : []),
+    ...(gmk ? [{ name: "Gemini/2.0-Flash",       fn: async () => {
+      const c = messages.filter(m => m.role !== "system").map(m => ({ role: m.role === "user" ? "user" : "model", parts: [{ text: m.content }] }));
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${gmk}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ contents: c, generationConfig: { maxOutputTokens: 2048 } }),
+        signal: AbortSignal.timeout(20000),
+      });
+      const d = await r.json() as { candidates: Array<{ content: { parts: Array<{ text: string }> } }> };
+      return d.candidates[0].content.parts[0].text;
+    }}] : []),
+    ...(msk ? [{ name: "Mistral/Small",          fn: () => callOAI("https://api.mistral.ai/v1", msk, "mistral-small-latest", messages, 20000) }] : []),
+    ...(nvk ? [{ name: "NVIDIA/Llama3.3-70B",    fn: () => callOAI("https://integrate.api.nvidia.com/v1", nvk, "meta/llama-3.3-70b-instruct", messages, 20000) }] : []),
+    ...(ork ? [{ name: "OpenRouter/DeepSeek-R1", fn: () => callOAI("https://openrouter.ai/api/v1", ork, "deepseek/deepseek-r1:free",    messages, 25000) }] : []),
+    ...(ork ? [{ name: "OpenRouter/Hermes3-8B",  fn: () => callOAI("https://openrouter.ai/api/v1", ork, "nousresearch/hermes-3-llama-3.1-8b:free", messages, 25000) }] : []),
+
+    // ── Tier 2: No key required (selalu tersedia) ─────────────────────────────
+    { name: "FreeLLM/GPT-4o-mini",    fn: () => callOAI("https://api.apisfreellm.com/v1", "free",  "gpt-4o-mini",             messages, 25000) },
+    { name: "Api.Airforce/GPT-4o-mini",fn: () => callOAI("https://api.airforce/v1",        "null",  "gpt-4o-mini",             messages, 20000) },
+    { name: "OpenClaw/DeepSeek-R1",    fn: () => callOAI("https://ai.trxenergy.vip/v1",    "",      "deepseek-r1",             messages, 20000) },
+    { name: "OpenRouter/NoKey",        fn: () => callOAI("https://openrouter.ai/api/v1",    "",      "meta-llama/llama-3.1-8b-instruct:free", messages, 25000) },
+    { name: "Paxsenix/GPT4", fn: async () => {
+      const last = messages.filter(m => m.role !== "system").slice(-3);
+      const prompt = last.map(m => `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`).join("\n") + "\nAssistant:";
+      const r = await fetch("https://api.paxsenix.biz.id/ai/gpt4", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messages: [{ role: "user", content: prompt }] }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const d = await r.json() as { message?: string; result?: string };
+      return d.message ?? d.result ?? "";
+    }},
   ];
 
-  for (const [fn, name] of providers) {
+  let reply = "";
+  for (const p of providers) {
     try {
-      reply = await fn();
-      if (reply?.trim()) { console.log(`[AI] ${name} OK`); break; }
+      reply = await p.fn();
+      if (reply) { console.log(`[AI] ✅ ${p.name}`); break; }
     } catch (e) {
-      console.error(`[AI][${name}]`, (e as Error).message);
+      const err = (e as Error).message;
+      const isLimit = /429|rate.?limit|quota|limit/i.test(err);
+      console.error(`[AI] ❌ ${p.name}: ${err}${isLimit ? " → switching" : ""}`);
     }
   }
 
   if (!reply) reply = "❌ Semua AI tidak tersedia saat ini. Coba lagi nanti.";
-
   history.push({ role: "assistant", content: reply });
   saveHistory(userId, history);
   return reply;
 }
+
